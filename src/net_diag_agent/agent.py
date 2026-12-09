@@ -1,10 +1,22 @@
+import time
 from google import genai
 from google.genai import types
+from google.genai.errors import ServerError
 from net_diag_agent.config import settings
 from net_diag_agent.knowledge import retrieve_runbook_context
 from net_diag_agent.schemas import DiagnosisReport
-from net_diag_agent.tools.connectivity import check_tcp_port, trace_route
-from net_diag_agent.tools.network import check_dns, ping_host
+from net_diag_agent.tools.connectivity import (
+    check_tcp_port,
+    check_tcp_port_v6,
+    trace_route,
+    trace_route_v6,
+)
+from net_diag_agent.tools.network import (
+    check_dns,
+    check_dns_v6,
+    ping_host,
+    ping_host_v6,
+)
 
 SYSTEM_INSTRUCTION = """
 Você é um especialista sênior em diagnóstico de redes e suporte técnico (Service Desk N1/N2).
@@ -17,7 +29,8 @@ Regras obrigatórias:
 3. Se uma ferramenta retornar erro ou timeout, registre isso como evidência objetiva.
 4. O campo 'hypothesis' deve refletir fielmente o resultado real da evidência: use títulos de falha ou bloqueio apenas quando o teste realmente falhar ou estiver bloqueado; quando o teste for bem-sucedido, descreva o estado confirmado/saudável (ex.: "Resolução DNS funcional", "Conectividade ICMP estável", "Porta TCP 443 acessível").
 5. Diferencie claramente falhas de DNS, alcançabilidade (ICMP/ping), bloqueio/serviço em porta TCP e roteamento/saltos.
-6. Ao concluir a investigação, responda estritamente no formato estruturado solicitado (DiagnosisReport), em português claro e técnico.
+6. Em testes IPv6, diferencie claramente se o domínio não possui registro AAAA, se a porta TCP IPv6 está aberta/fechada ou se o ICMPv6/rota IPv6 falhou por ausência de rota/firewall.
+7. Ao concluir a investigação, responda estritamente no formato estruturado solicitado (DiagnosisReport), em português claro e técnico.
 """
 
 
@@ -29,15 +42,43 @@ def _build_client() -> genai.Client:
     return genai.Client(api_key=settings.gemini_api_key)
 
 
+def _generate_with_retry(
+    client: genai.Client,
+    *,
+    model: str,
+    contents: list[types.Content],
+    config: types.GenerateContentConfig,
+    max_attempts: int = 4,
+    base_delay: float = 1.5,
+):
+    """Chama generate_content com nova tentativa em caso de sobrecarga temporária (503)."""
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=config,
+            )
+        except ServerError as exc:
+            is_retryable = getattr(exc, "code", None) in (429, 500, 502, 503, 504)
+            if not is_retryable or attempt == max_attempts:
+                raise
+            time.sleep(base_delay * (2 ** (attempt - 1)))
+
+
 def run_diagnosis(prompt: str) -> tuple[DiagnosisReport, list[dict]]:
     """Executa o loop do agente com tool calling e retorna o laudo estruturado e o log das chamadas."""
     client = _build_client()
 
     tools_map = {
         "check_dns": check_dns,
+        "check_dns_v6": check_dns_v6,
         "ping_host": ping_host,
+        "ping_host_v6": ping_host_v6,
         "check_tcp_port": check_tcp_port,
+        "check_tcp_port_v6": check_tcp_port_v6,
         "trace_route": trace_route,
+        "trace_route_v6": trace_route_v6,
     }
 
     tool_declarations = list(tools_map.values())
@@ -61,7 +102,8 @@ def run_diagnosis(prompt: str) -> tuple[DiagnosisReport, list[dict]]:
     ]
 
     for _ in range(settings.max_agent_iterations):
-        response = client.models.generate_content(
+        response = _generate_with_retry(
+            client,
             model=settings.gemini_model,
             contents=contents,
             config=config,
@@ -137,7 +179,8 @@ def run_diagnosis(prompt: str) -> tuple[DiagnosisReport, list[dict]]:
         )
     )
 
-    structured_response = client.models.generate_content(
+    structured_response = _generate_with_retry(
+        client,
         model=settings.gemini_model,
         contents=contents,
         config=types.GenerateContentConfig(

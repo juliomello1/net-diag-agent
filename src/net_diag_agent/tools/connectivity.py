@@ -36,6 +36,50 @@ def check_tcp_port(host: str, port: int) -> dict:
         ).model_dump()
 
 
+def check_tcp_port_v6(host: str, port: int) -> dict:
+    """Testa conectividade TCP exclusivamente via IPv6 (AF_INET6) na porta informada."""
+    start = time.perf_counter()
+    try:
+        clean_host = validate_host(host)
+        if not isinstance(port, int) or port < 1 or port > 65535:
+            raise ValueError(f"Porta TCP inválida: {port}. Use um valor entre 1 e 65535.")
+
+        infos = socket.getaddrinfo(
+            clean_host,
+            port,
+            family=socket.AF_INET6,
+            type=socket.SOCK_STREAM,
+        )
+        if not infos:
+            raise OSError(f"Nenhum endereço IPv6 encontrado para '{clean_host}'.")
+
+        target_ip = infos[0][4][0]
+        scope_id = infos[0][4][3] if len(infos[0][4]) > 3 else 0
+
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+            sock.settimeout(settings.tcp_timeout_sec)
+            sock.connect((target_ip, port, 0, scope_id))
+
+        latency_ms = round((time.perf_counter() - start) * 1000, 2)
+        return {
+            "host": clean_host,
+            "ipv6_address": target_ip,
+            "port": port,
+            "is_open": True,
+            "latency_ms": latency_ms,
+            "error": None,
+        }
+    except Exception as exc:
+        latency_ms = round((time.perf_counter() - start) * 1000, 2)
+        return {
+            "host": host,
+            "port": port,
+            "is_open": False,
+            "latency_ms": latency_ms,
+            "error": str(exc),
+        }
+
+
 def _parse_hops(output: str, max_hops: int) -> list[TracerouteHop]:
     hops: list[TracerouteHop] = []
     for line in output.splitlines():
@@ -112,6 +156,53 @@ def trace_route(host: str, max_hops: int = 15) -> dict:
             hops=[],
             completed=False,
             error="Tempo limite esgotado durante o traceroute.",
+        ).model_dump()
+    except Exception as exc:
+        return TracerouteResult(
+            host=host,
+            max_hops=max_hops,
+            hops=[],
+            completed=False,
+            error=str(exc),
+        ).model_dump()
+
+
+def trace_route_v6(host: str, max_hops: int = 15) -> dict:
+    """Executa traceroute/tracert em IPv6 (-6) para mapear os saltos até o destino."""
+    try:
+        clean_host = validate_host(host)
+        safe_hops = max(1, min(max_hops, 30))
+        is_windows = platform.system().lower() == "windows"
+
+        if is_windows:
+            cmd = ["tracert", "-6", "-d", "-h", str(safe_hops), "-w", "1500", clean_host]
+        else:
+            cmd = ["traceroute", "-6", "-n", "-m", str(safe_hops), "-w", "1.5", clean_host]
+
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            shell=False,
+            timeout=settings.traceroute_timeout_sec,
+        )
+        combined = f"{proc.stdout}\n{proc.stderr}"
+        hops = _parse_hops(combined, safe_hops)
+
+        return TracerouteResult(
+            host=clean_host,
+            max_hops=safe_hops,
+            hops=hops,
+            completed=len(hops) > 0,
+            error=None if hops else "Nenhum salto IPv6 capturado ou sem rota IPv6.",
+        ).model_dump()
+    except subprocess.TimeoutExpired:
+        return TracerouteResult(
+            host=host,
+            max_hops=max_hops,
+            hops=[],
+            completed=False,
+            error="Tempo limite esgotado durante o traceroute IPv6.",
         ).model_dump()
     except Exception as exc:
         return TracerouteResult(
