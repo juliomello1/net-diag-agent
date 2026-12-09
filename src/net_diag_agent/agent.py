@@ -1,6 +1,7 @@
 from google import genai
 from google.genai import types
 from net_diag_agent.config import settings
+from net_diag_agent.knowledge import retrieve_runbook_context
 from net_diag_agent.schemas import DiagnosisReport
 from net_diag_agent.tools.connectivity import check_tcp_port, trace_route
 from net_diag_agent.tools.network import check_dns, ping_host
@@ -116,10 +117,18 @@ def run_diagnosis(prompt: str) -> tuple[DiagnosisReport, list[dict]]:
 
         contents.append(types.Content(role="user", parts=response_parts))
 
-    # Solicita a consolidação final estritamente no schema DiagnosisReport
+    # Solicita a consolidação final estritamente no schema DiagnosisReport com runbooks
+    runbook_context, _ = retrieve_runbook_context(prompt)
+    runbook_block = (
+        f"\n\nProcedimentos operacionais (Runbooks) aplicáveis:\n{runbook_context}"
+        if runbook_context
+        else ""
+    )
+
     evidence_context = (
-        "Com base exclusivamente nas evidências coletadas na conversa acima, "
-        "gere o laudo técnico final estruturado."
+        "Com base exclusivamente nas evidências coletadas na conversa acima "
+        "e seguindo as diretrizes dos runbooks abaixo quando aplicáveis, "
+        f"gere o laudo técnico final estruturado.{runbook_block}"
     )
     contents.append(
         types.Content(
