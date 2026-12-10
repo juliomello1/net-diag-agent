@@ -9,3 +9,8 @@ description = "Agente autônomo de diagnóstico de rede com Tool Calling"
 requires-python = ">=3.11"
 
 [tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+addopts = "--import-mode=importlib"
